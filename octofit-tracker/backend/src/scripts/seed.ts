@@ -13,6 +13,10 @@ async function upsertDemoUser(name: string, email: string, teamId: InstanceType<
     { upsert: true, new: true, setDefaultsOnInsert: true },
   );
   await Team.updateOne({ _id: teamId }, { $addToSet: { members: user._id } });
+  await Team.updateMany(
+    { _id: { $ne: teamId }, members: user._id },
+    { $pull: { members: user._id } },
+  );
   return user;
 }
 
