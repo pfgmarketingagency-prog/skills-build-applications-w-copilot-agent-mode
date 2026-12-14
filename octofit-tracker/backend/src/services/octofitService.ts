@@ -54,7 +54,15 @@ export async function listTeams() {
   return Team.find().lean();
 }
 
-export async function createTeam(input: unknown) {
+// Serialize roster changes in this single-process lab API.
+let rosterQueue = Promise.resolve();
+export function createTeam(input: unknown) {
+  const result = rosterQueue.then(() => createTeamSequentially(input));
+  rosterQueue = result.then(() => undefined, () => undefined);
+  return result;
+}
+
+async function createTeamSequentially(input: unknown) {
   if (!isRecord(input)) throw httpError(400, 'Team input is required');
 
   const name = typeof input.name === 'string' ? input.name.trim() : '';
@@ -68,7 +76,8 @@ export async function createTeam(input: unknown) {
     if (input.members.some((member) => typeof member !== 'string' || !mongoose.isValidObjectId(member))) {
       throw httpError(400, 'Team members must contain valid user IDs');
     }
-    memberIds = input.members.map((member) => new mongoose.Types.ObjectId(member));
+    memberIds = Array.from(new Set(input.members.map((member: string) => member.toLowerCase())),
+      (id) => new mongoose.Types.ObjectId(id));
 
     const memberCount = await User.countDocuments({ _id: { $in: memberIds } });
     if (memberCount !== memberIds.length) throw httpError(404, 'One or more team members were not found');
@@ -106,6 +115,7 @@ export async function getLeaderboard() {
   );
 
   return totals
+    .filter((entry) => entry._id != null && teamNames.has(entry._id.toString()))
     .map((entry: { _id: mongoose.Types.ObjectId; totalPoints: number }) => ({
       teamName: teamNames.get(entry._id.toString()) ?? 'Unknown team',
       totalPoints: entry.totalPoints,
@@ -120,7 +130,7 @@ export async function getLeaderboard() {
 }
 
 export async function suggestWorkouts(userEmail: string) {
-  const email = decodeURIComponent(userEmail).trim().toLowerCase();
+  const email = userEmail.trim().toLowerCase();
   if (!email) throw httpError(400, 'A user email is required');
 
   const user = await User.findOne({ email }).lean();
@@ -135,30 +145,27 @@ export async function suggestWorkouts(userEmail: string) {
     typeof activity.type === 'string' && activity.type.trim().length > 0,
   )?.type.trim().toLowerCase();
   const goal = typeof user.fitnessGoal === 'string' ? user.fitnessGoal.trim().toLowerCase() : '';
-  const focusAliases: Record<string, string[]> = {
-    endurance: ['endurance', 'run', 'walk', 'cycle'],
-    strength: ['strength'],
-  };
-
-  const targetFocuses = [...new Set([
-    ...(goal ? focusAliases[goal] ?? [goal] : []),
-    ...(recentFocus ? focusAliases[recentFocus] ?? [recentFocus] : []),
-  ])];
+  const aliases = new Map<string, string[]>([
+    ['endurance', ['run', 'walk', 'cycle']],
+    ['run', ['endurance']], ['walk', ['endurance']], ['cycle', ['endurance']],
+  ]);
+  const matches = (criterion: string, focus: string) =>
+    Boolean(criterion) && (criterion === focus || !!aliases.get(criterion)?.includes(focus));
 
   const workouts = await Workout.find().lean();
-  const matching = workouts.find((workout) =>
-    targetFocuses.includes(workout.focus.trim().toLowerCase()),
-  ) ?? workouts.find((workout) =>
-    workout.focus.trim().toLowerCase() === goal,
-  ) ?? workouts[0];
-
-  if (!matching) return [];
-
-  const reason = recentFocus
-    ? `Matches your recent ${recentFocus} activity${goal ? ` and ${goal} goal` : ''}.`
-    : goal
-      ? `Matches your ${goal} fitness goal.`
-      : 'Recommended from available workouts.';
+  const candidates = workouts.map((workout) => {
+    const focus = workout.focus.trim().toLowerCase();
+    const byGoal = matches(goal, focus);
+    const byActivity = matches(recentFocus ?? '', focus);
+    const score = (byGoal ? (focus === goal ? 4 : 2) : 0) + (byActivity ? 1 : 0);
+    return { workout, byGoal, byActivity, score };
+  });
+  const best = candidates.sort((a, b) => b.score - a.score)[0];
+  if (!best?.score) return [];
+  const matching = best.workout;
+  const reason = best.byActivity
+    ? `Matches your recent ${recentFocus} activity${best.byGoal ? ` and ${goal} goal` : ''}.`
+    : `Matches your ${goal} fitness goal.`;
 
   return [{ ...matching, reason }];
 }
